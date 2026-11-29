@@ -1,4 +1,4 @@
-// Run: node --test mcp-server/
+// Run: node --test mcp-server/server.test.mjs
 // Uses a throwaway copy of a real Cherry Studio database (the dev one by default), never the original.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -121,4 +121,47 @@ test('--check reports a missing database as BAD and an unknown layout as BAD', a
   const unknown = await check(old)
   assert.ok(unknown.some((line) => /^BAD the message table has no/.test(line)))
   assert.ok(unknown.some((line) => line.startsWith('OK  Node')))
+})
+
+/** A database with just the columns this tool needs (no Cherry Studio install required). */
+function syntheticDb() {
+  const file = path.join(mkdtempSync(path.join(os.tmpdir(), 'clear-conv-')), 'cherrystudio.sqlite')
+  const db = new DatabaseSync(file)
+  db.exec(
+    'CREATE TABLE message (id TEXT PRIMARY KEY, parent_id TEXT, topic_id TEXT, role TEXT, data TEXT, status TEXT, created_at INTEGER, updated_at INTEGER, deleted_at INTEGER)'
+  )
+  const insert = db.prepare('INSERT INTO message (id, parent_id, topic_id, role, data, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+  const text = (id) => JSON.stringify({ parts: [{ type: 'text', text: id }] })
+  const now = Date.now()
+  const day = 24 * 60 * 60 * 1000
+  // Topic A: a reply that was left "pending" two days ago (Cherry Studio closed mid-reply).
+  insert.run('rootA', null, 'A', 'root', '{}', 'success', now - 3 * day, now - 3 * day)
+  insert.run('oldU', 'rootA', 'A', 'user', text('old question'), 'success', now - 2 * day, now - 2 * day)
+  insert.run('oldA', 'oldU', 'A', 'assistant', text(''), 'pending', now - 2 * day, now - 2 * day)
+  // Topic B: u1 → a1 → u2 → a2, with a2 being written right now.
+  insert.run('rootB', null, 'B', 'root', '{}', 'success', now - day, now - day)
+  insert.run('u1', 'rootB', 'B', 'user', text('u1'), 'success', now - 60000, now - 60000)
+  insert.run('a1', 'u1', 'B', 'assistant', text('a1'), 'success', now - 50000, now - 50000)
+  insert.run('u2', 'a1', 'B', 'user', text('please clear'), 'success', now - 2000, now - 2000)
+  insert.run('a2', 'u2', 'B', 'assistant', text(''), 'pending', now - 1000, now - 1000)
+  db.close()
+  return file
+}
+
+test('a reply left pending long ago does not block the clear', () => {
+  const file = syntheticDb()
+  const outcome = clearConversation(file)
+  assert.equal(outcome.status, 'cleared')
+  assert.equal(outcome.clearedCount, 2)
+  assert.equal(rowOf(file, rowOf(file, 'u2').parent_id).parent_id, 'a1', 'the divider sits between a1 and u2')
+  assert.equal(rowOf(file, 'oldU').parent_id, 'rootA', 'the other chat is untouched')
+})
+
+test('two chats generating right now: still refuses', () => {
+  const file = syntheticDb()
+  const db = new DatabaseSync(file)
+  db.prepare('UPDATE message SET created_at = ? WHERE id = ?').run(Date.now() - 500, 'oldA')
+  db.close()
+  assert.equal(clearConversation(file).status, 'unavailable')
+  assert.equal(rowOf(file, 'u2').parent_id, 'a1', 'nothing may change')
 })
