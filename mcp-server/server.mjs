@@ -24,6 +24,9 @@ const LATEST_API = 'https://api.github.com/repos/William20100221/cherry-studio-c
 const MIN_NODE = [22, 13]
 const REQUIRED_COLUMNS = ['id', 'parent_id', 'topic_id', 'role', 'data', 'status', 'created_at', 'updated_at', 'deleted_at']
 const KEEP_BACKUPS = 3
+// A reply left "pending" by a crash or a closed window stays that way. The one being written now
+// started moments ago (the model calls this tool before it answers).
+const RECENT_MS = 15 * 60 * 1000
 
 const DESCRIPTION = [
   'Reset the conversation context: earlier messages stay visible to the user but are no longer sent to you.',
@@ -104,9 +107,14 @@ export function clearConversation(dbPath = defaultDbPath()) {
     checkSchema(db)
 
     const pending = db
-      .prepare("SELECT parent_id FROM message WHERE role = 'assistant' AND status = 'pending' AND deleted_at IS NULL")
+      .prepare("SELECT parent_id, created_at FROM message WHERE role = 'assistant' AND status = 'pending' AND deleted_at IS NULL")
       .all()
-    const parents = [...new Set(pending.map((r) => r.parent_id))]
+    let parents = [...new Set(pending.map((r) => r.parent_id))]
+    if (parents.length > 1) {
+      // Old leftovers would make every clear refuse; only a recent reply can be the one being answered.
+      const since = Date.now() - RECENT_MS
+      parents = [...new Set(pending.filter((r) => Number(r.created_at) >= since).map((r) => r.parent_id))]
+    }
     if (parents.length === 0) {
       return result('unavailable', 'No reply is being generated, so there is nothing to attach the clear to. Tell the user to press Ctrl+K instead.')
     }
@@ -187,9 +195,10 @@ export async function check(dbPath = defaultDbPath()) {
   try {
     const response = await fetch(LATEST_API, { headers: { accept: 'application/vnd.github+json' } })
     const latest = (await response.json()).tag_name?.replace(/^v/, '')
+    if (!response.ok || !latest) throw new Error(`GitHub answered ${response.status}`) // e.g. rate limited
     lines.push(latest === VERSION ? `OK  version ${VERSION} is the newest` : `UPDATE ${VERSION} installed, ${latest} available at ${RELEASES_URL}`)
   } catch {
-    lines.push('??  could not check for a newer version (offline?)')
+    lines.push('??  could not check for a newer version (offline, or GitHub is busy)')
   }
   return lines
 }
